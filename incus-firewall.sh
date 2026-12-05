@@ -144,7 +144,7 @@ REQUIRED_CMDS=(
 )
 
 install_deps() {
-    local missing=() entry cmd pkg list="" still=""
+    local missing=() entry cmd list="" still=""
     for entry in "${REQUIRED_CMDS[@]}"; do
         cmd="${entry%%:*}"
         if ! command -v "$cmd" &>/dev/null; then
