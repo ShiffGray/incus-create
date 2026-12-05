@@ -18,6 +18,10 @@ AUTH_KEYS_FILE="$HOME/.ssh/authorized_keys"
 GENERATE="yes" # yes = генерировать, no = только синхронизация
 SSH_PORTS=() # активные SSH-порты из sshd_config (для UFW-правила)
 OLD_SSH_PORTS=() # порты, бывшие активными до смены (закрываются в UFW после открытия нового)
+# Что делать с ключами в authorized_keys, которых нет файлами в OUTDIR:
+# ask (по умолчанию) — спросить, ответ по умолчанию «нет» (сохранить);
+# yes — удалить с резервной копией; no — сохранить без вопроса.
+CLEAN_FOREIGN="ask"
 
 # ─── Флаги ─────────────────────────────────────────
 parse_flags() {
@@ -26,6 +30,8 @@ parse_flags() {
             -n) if [ $# -lt 2 ]; then log_error "$MSG_UNKNOWN_FLAG -n"; exit 1; fi; NAME="$2"; shift 2 ;;
             -o) OUTDIR="$2"; shift 2 ;;
             --serve|-s) SERVE_ALL=1; shift ;;
+            --clean-foreign) CLEAN_FOREIGN=yes; shift ;;
+            --keep-foreign) CLEAN_FOREIGN=no; shift ;;
             --help|-h) echo "$HELP_USAGE"; echo "$HELP_FLAGS"; exit 0 ;;
             *) log_error "$MSG_UNKNOWN_FLAG $1"; exit 1 ;;
         esac
@@ -173,25 +179,135 @@ set_sshd_opt() {
     return 1
 }
 
+# Строки authorized_keys, которые НЕ принадлежат этому скрипту (добавлены
+# вручную или другими средствами). Свои строки идут блоком:
+#   "# ssh-keys: <имя>" + следующая строка (сам ключ).
+# Такой блок при пересборке заменяется/удаляется скриптом, а всё остальное
+# по умолчанию сохраняется — иначе первый запуск молча стирал чужие ключи.
+auth_keys_foreign_lines() {
+    [ -f "$AUTH_KEYS_FILE" ] || return 0
+    awk '
+        /^# ssh-keys: / { skip = 1; next }
+        {
+            if (skip) { skip = 0; next }
+            print
+        }
+    ' "$AUTH_KEYS_FILE"
+}
+
+# Резервная копия authorized_keys перед любой перезаписью (рядом, chmod 600).
+backup_auth_keys() {
+    [ -f "$AUTH_KEYS_FILE" ] || return 0
+    local bak="$AUTH_KEYS_FILE.bak"
+    if cp -a "$AUTH_KEYS_FILE" "$bak" 2>/dev/null; then
+        chmod 600 "$bak" 2>/dev/null || true
+        log_info "$MSG_AUTH_KEYS_BACKUP" "$bak"
+        return 0
+    fi
+    log_error "$MSG_AUTH_KEYS_BACKUP_FAIL"
+    return 1
+}
+
 # Пересобирает authorized_keys из папки ключей: для каждого *.pub пишет
 # строку-маркер "# ssh-keys: <имя>" и сам ключ. Строки для файлов, которых
 # больше нет в папке, исчезают автоматически.
+# Сторонние ключи (не из папки) по умолчанию СОХРАНЯЮТСЯ: удалить их можно,
+# только ответив «да» на вопрос (или флагом --clean-foreign), и перед любым
+# изменением файла создаётся резервная копия authorized_keys.bak.
 sync_auth_keys() {
     mkdir -p "$OUTDIR"
     mkdir -p "$(dirname "$AUTH_KEYS_FILE")"
-    : > "$AUTH_KEYS_FILE"
-    chmod 600 "$AUTH_KEYS_FILE"
-    local pub base
+
+    # 1) «Свои» блоки из папки ключей
+    local managed="" pub base managed_cnt=0
     for pub in "$OUTDIR"/*.pub; do
         [ -f "$pub" ] || continue
         base=$(basename "$pub" .pub)
-        echo "# ssh-keys: $base" >> "$AUTH_KEYS_FILE"
-        cat "$pub" >> "$AUTH_KEYS_FILE"
+        managed+="# ssh-keys: $base"$'\n'
+        managed+="$(cat "$pub")"$'\n'
+        managed_cnt=$((managed_cnt + 1))
     done
+
+    # 2) Сторонние строки и их количество
+    local foreign="" fcount=0
+    foreign=$(auth_keys_foreign_lines 2>/dev/null || true)
+    if [ -n "$foreign" ]; then
+        fcount=$(printf '%s\n' "$foreign" | grep -cvE '^[[:space:]]*(#|$)' || true)
+        [ -z "$fcount" ] && fcount=0
+    fi
+
+    # 3) Удалять ли сторонние ключи: по умолчанию нет
+    local drop_foreign=0
+    if [ "$fcount" -gt 0 ]; then
+        case "$CLEAN_FOREIGN" in
+            yes)
+                drop_foreign=1
+                ;;
+            no)
+                log_info "$MSG_CLEAN_FOREIGN_KEPT" "$fcount"
+                ;;
+            *)
+                if [ -t 0 ] && [ -t 1 ]; then
+                    local ans=""
+                    read -r -p "$(printf "$MSG_ASK_CLEAN_FOREIGN" "$fcount")" ans
+                    case "${ans,,}" in
+                        y|yes) drop_foreign=1 ;;
+                        *) log_info "$MSG_CLEAN_FOREIGN_KEPT" "$fcount" ;;
+                    esac
+                else
+                    # без терминала (cron/пайп) вопрос не задаём — безопасный дефолт
+                    log_info "$MSG_CLEAN_FOREIGN_AUTO" "$fcount"
+                fi
+                ;;
+        esac
+    fi
+
+    # 4) Итоговое содержимое
+    local content="$managed"
+    if [ "$fcount" -gt 0 ] && [ "$drop_foreign" -eq 0 ]; then
+        content+="$foreign"$'\n'
+    fi
+
+    # 5) Пишем только если реально изменилось (идемпотентность).
+    # Сравниваем ПОБАЙТОВО: $(cat) съедает хвостовые переводы строк, из-за чего
+    # одинаковые файлы выглядели бы разными и перезаписывались каждый запуск.
+    if [ -f "$AUTH_KEYS_FILE" ] && printf '%s' "$content" | cmp -s - "$AUTH_KEYS_FILE"; then
+        log_info "$MSG_SYNC_NO_CHANGES"
+        return 0
+    fi
+
+    # 6) Бэкап перед перезаписью — только если было что терять
+    if [ -s "$AUTH_KEYS_FILE" ]; then
+        backup_auth_keys || return 1
+    fi
+
+    # 7) Атомарная запись
+    local tmp="$AUTH_KEYS_FILE.tmp.$$"
+    if ! printf '%s' "$content" > "$tmp" 2>/dev/null; then
+        log_error "$MSG_AUTH_KEYS_WRITE_FAIL"
+        rm -f "$tmp" 2>/dev/null || true
+        return 1
+    fi
+    chmod 600 "$tmp" 2>/dev/null || true
+    if ! mv -f "$tmp" "$AUTH_KEYS_FILE" 2>/dev/null; then
+        log_error "$MSG_AUTH_KEYS_WRITE_FAIL"
+        rm -f "$tmp" 2>/dev/null || true
+        return 1
+    fi
+    chmod 600 "$AUTH_KEYS_FILE" 2>/dev/null || true
+
+    if [ "$fcount" -gt 0 ] && [ "$drop_foreign" -eq 1 ]; then
+        log_success "$MSG_CLEAN_FOREIGN_REMOVED" "$fcount"
+    fi
+    log_success "$MSG_AUTH_KEYS_UPDATED" "$managed_cnt"
+    return 0
 }
 
 setup_sshd() {
-    sync_auth_keys
+    if ! sync_auth_keys; then
+        log_error "$MSG_SYNC_FAILED"
+        return 1
+    fi
     local changed=0
     set_sshd_opt "PubkeyAuthentication" "yes" || changed=1
 
@@ -526,7 +642,10 @@ main() {
     else
         # только синхронизация: пересобираем authorized_keys из папки ключей
         log_info "$MSG_SYNC_ONLY"
-        sync_auth_keys
+        if ! sync_auth_keys; then
+            log_error "$MSG_SYNC_FAILED"
+            exit 1
+        fi
         log_success "$MSG_SYNC_DONE"
     fi
     echo ""
@@ -547,7 +666,7 @@ log_error() { printf "${RED}>>> [SSH]${NC} ❌ $1\n" "${@:2}" >&2; }
 init_lang() {
     if [[ "$LANG" == ru_RU* ]]; then
         HELP_USAGE="ssh-keys -n <имя> [-o <папка>] [-s|--serve]"
-        HELP_FLAGS=" -n <имя>     префикс имени файлов ключей (обязательно)\n -o <папка>   каталог для ключей (по умолчанию: ~/.ssh/keys)\n -s|--serve  только HTTP-экспорт всей папки ключей"
+        HELP_FLAGS=" -n <имя>     префикс имени файлов ключей (обязательно)\n -o <папка>   каталог для ключей (по умолчанию: ~/.ssh/keys)\n -s|--serve  только HTTP-экспорт всей папки ключей\n --clean-foreign  удалить из authorized_keys ключи, которых нет файлами (по умолчанию спрашивается, ответ «нет»)\n --keep-foreign   сохранять такие ключи без вопроса"
         MSG_UNKNOWN_FLAG="Неизвестный флаг:"
         MSG_ASK_NAME="Имя файла ключа (Enter = %s): "
         MSG_ASK_PASS="Парольная фраза для ключа (Enter = без пароля): "
@@ -558,6 +677,16 @@ init_lang() {
         MSG_GEN_INVALID="Некорректный ответ (допустимо: y/n/exit/close/clear)"
         MSG_SYNC_ONLY="Синхронизация без генерации"
         MSG_SYNC_DONE="Синхронизация завершена"
+        MSG_ASK_CLEAN_FOREIGN="В authorized_keys есть ключи, которых нет в виде файлов (%s шт.). Удалить их? [y/N]: "
+        MSG_CLEAN_FOREIGN_KEPT="Сторонние ключи сохранены: %s"
+        MSG_CLEAN_FOREIGN_AUTO="Сторонние ключи сохранены (нет терминала для вопроса): %s"
+        MSG_CLEAN_FOREIGN_REMOVED="Удалено сторонних ключей: %s"
+        MSG_AUTH_KEYS_BACKUP="Резервная копия authorized_keys: %s"
+        MSG_AUTH_KEYS_BACKUP_FAIL="Не удалось создать резервную копию authorized_keys — запись отменена"
+        MSG_AUTH_KEYS_WRITE_FAIL="Не удалось записать authorized_keys"
+        MSG_AUTH_KEYS_UPDATED="authorized_keys обновлён, ключей из папки: %s"
+        MSG_SYNC_NO_CHANGES="authorized_keys без изменений"
+        MSG_SYNC_FAILED="Синхронизация authorized_keys не выполнена"
         MSG_GEN_START="Генерация ключа:"
         MSG_GEN_KEY="Приватный ключ:"
         MSG_GEN_PUB="Публичный ключ:"
@@ -615,7 +744,7 @@ init_lang() {
         MSG_EXPORT_HTTP_STOPPED="HTTP-сервер остановлен"
     else
         HELP_USAGE="ssh-keys -n <name> [-o <dir>] [-s|--serve]"
-        HELP_FLAGS=" -n <name>  key filename prefix (required)\n -o <dir>   directory for keys (default: ~/.ssh/keys)\n -s|--serve serve whole keys folder over HTTP only"
+        HELP_FLAGS=" -n <name>  key filename prefix (required)\n -o <dir>   directory for keys (default: ~/.ssh/keys)\n -s|--serve serve whole keys folder over HTTP only\n --clean-foreign  remove authorized_keys entries that have no key file (asks first, default No)\n --keep-foreign   keep such entries without asking"
         MSG_UNKNOWN_FLAG="Unknown flag:"
         MSG_ASK_NAME="Key filename (Enter = %s): "
         MSG_ASK_PASS="Key passphrase (Enter = none): "
@@ -626,6 +755,16 @@ init_lang() {
         MSG_GEN_INVALID="Invalid answer (y/n/exit/close/clear)"
         MSG_SYNC_ONLY="Sync only, no generation"
         MSG_SYNC_DONE="Sync complete"
+        MSG_ASK_CLEAN_FOREIGN="authorized_keys contains keys with no matching file (%s). Delete them? [y/N]: "
+        MSG_CLEAN_FOREIGN_KEPT="Foreign keys kept: %s"
+        MSG_CLEAN_FOREIGN_AUTO="Foreign keys kept (no terminal to ask): %s"
+        MSG_CLEAN_FOREIGN_REMOVED="Foreign keys removed: %s"
+        MSG_AUTH_KEYS_BACKUP="authorized_keys backup: %s"
+        MSG_AUTH_KEYS_BACKUP_FAIL="Failed to back up authorized_keys — write aborted"
+        MSG_AUTH_KEYS_WRITE_FAIL="Failed to write authorized_keys"
+        MSG_AUTH_KEYS_UPDATED="authorized_keys updated, keys from folder: %s"
+        MSG_SYNC_NO_CHANGES="authorized_keys unchanged"
+        MSG_SYNC_FAILED="authorized_keys sync failed"
         MSG_GEN_START="Generating key:"
         MSG_GEN_KEY="Private key:"
         MSG_GEN_PUB="Public key:"
