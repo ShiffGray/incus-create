@@ -16,7 +16,12 @@ SERVE_ALL=0
 EXPORT_DIR=""
 DAYS_SET=0
 GENERATED_NAMES=()
-CLEANUP_ENABLE="yes" # yes = зачистить из панели сертификаты, которых нет в папке
+# Что делать с сертификатами в панели, которых нет файлами в OUTDIR:
+# ask (по умолчанию) — спросить, ответ по умолчанию «нет» (сохранить);
+# yes — зачистить без вопроса (--cleanup); no — сохранить без вопроса (--keep).
+# Бэкап здесь невозможен (сертификаты в trust store панели), поэтому защита —
+# только явное согласие: молча ничего не удаляется.
+CLEANUP_ENABLE="ask"
 GENERATE="yes" # yes = генерировать, no = только синхронизация
 
 # ─── Флаги ─────────────────────────────────────────
@@ -27,6 +32,8 @@ parse_flags() {
             -d) DAYS="$2"; DAYS_SET=1; shift 2 ;;
             -o) OUTDIR="$2"; shift 2 ;;
             --serve|-s) SERVE_ALL=1; shift ;;
+            --cleanup) CLEANUP_ENABLE="yes"; shift ;;
+            --keep) CLEANUP_ENABLE="no"; shift ;;
             --help|-h) echo "$HELP_USAGE"; echo "$HELP_FLAGS"; exit 0 ;;
             *) log_error "$MSG_UNKNOWN_FLAG" "$1"; exit 1 ;;
         esac
@@ -113,12 +120,55 @@ ask_days() {
         log_info "$MSG_DAYS_AUTO" "$DAYS"
     fi
 }
+# Сколько client-сертификатов в панели не имеет .crt в папке (кандидаты на чистку).
+count_orphan_trust() {
+    incus_ui_ready || { printf '0'; return 0; }
+    local -A _local=()
+    local _crt _fp
+    for _crt in "$OUTDIR"/*.crt; do
+        [ -f "$_crt" ] || continue
+        _fp=$(trust_fp "$_crt")
+        [ -n "$_fp" ] && _local["$_fp"]=1
+    done
+    local _n=0 _name _f
+    while read -r _name _f; do
+        [ -z "$_f" ] && continue
+        [ -z "${_local[$_f]+x}" ] && _n=$((_n + 1))
+    done < <(trust_client_names_fps)
+    printf '%s' "$_n"
+}
+
+# Спрашивает про зачистку панели. По умолчанию (Enter) — НЕТ, ничего не удаляем.
+# В неинтерактивном режиме (cron/пайп) вопрос не задаётся: безопасный дефолт.
 ask_cleanup() {
-    read -r -p "$MSG_ASK_CLEANUP" CLEANUP_ANSWER
-    case "${CLEANUP_ANSWER,,}" in
-        n|no) CLEANUP_ENABLE="no" ;;
-        *) CLEANUP_ENABLE="yes" ;;
+    local n
+    n=$(count_orphan_trust)
+    if [ "${n:-0}" -eq 0 ]; then
+        log_info "$MSG_CLEANUP_NOTHING"
+        CLEANUP_ENABLE="no"
+        return
+    fi
+    case "$CLEANUP_ENABLE" in
+        yes)
+            log_info "$MSG_CLEANUP_ENABLED" "$n"
+            return
+            ;;
+        no)
+            log_info "$MSG_CLEANUP_KEPT" "$n"
+            return
+            ;;
     esac
+    if [ -t 0 ] && [ -t 1 ]; then
+        local ans=""
+        read -r -p "$(printf "$MSG_ASK_CLEANUP" "$n")" ans
+        case "${ans,,}" in
+            y|yes) CLEANUP_ENABLE="yes" ;;
+            *) CLEANUP_ENABLE="no"; log_info "$MSG_CLEANUP_KEPT" "$n" ;;
+        esac
+    else
+        log_info "$MSG_CLEANUP_AUTO" "$n"
+        CLEANUP_ENABLE="no"
+    fi
 }
 ask_generate() {
     while true; do
@@ -425,7 +475,10 @@ main() {
     else
         # только синхронизация: добавляем/удаляем сертификаты по папке
         log_info "$MSG_SYNC_ONLY"
-        cleanup_incus_trust
+        ask_cleanup
+        if [ "$CLEANUP_ENABLE" = "yes" ]; then
+            cleanup_incus_trust
+        fi
         sync_incus_trust
         log_success "$MSG_SYNC_DONE"
     fi
@@ -447,7 +500,7 @@ log_error() { printf "${RED}>>> [CERT]${NC} ❌ $1\n" "${@:2}" >&2; }
 init_lang() {
     if [[ "$LANG" == ru_RU* ]]; then
         HELP_USAGE="incus-cert -n <имя> [-d <дни>] [-o <папка>] [-s|--serve]"
-        HELP_FLAGS=" -n <имя>     префикс имени файлов сертификата (обязательно)\n -d <дни>    срок действия в днях (по умолчанию: авто-максимум)\n -o <папка>  каталог для сертификатов (по умолчанию: ~/.ssh/incus-certs)\n -s|--serve  только HTTP-экспорт всей папки"
+        HELP_FLAGS=" -n <имя>     префикс имени файлов сертификата (обязательно)\n -d <дни>    срок действия в днях (по умолчанию: авто-максимум)\n -o <папка>  каталог для сертификатов (по умолчанию: ~/.ssh/incus-certs)\n -s|--serve  только HTTP-экспорт всей папки\n --cleanup   удалить из панели сертификаты, которых нет в папке (без вопроса)\n --keep      сохранить их (по умолчанию спрашивается, ответ «нет»)"
         MSG_UNKNOWN_FLAG="Неизвестный флаг: %s"
         MSG_ASK_NAME="Имя файла сертификата (Enter = %s): "
         MSG_ASK_DESC="Описание/CN (Enter = %s): "
@@ -455,7 +508,11 @@ init_lang() {
         MSG_ASK_PASS_CONFIRM="Подтвердите пароль (Enter = пропустить): "
         MSG_PASS_MISMATCH="Пароли не совпадают — попробуйте ещё раз"
         MSG_ASK_DAYS="Срок действия в днях (Enter = подобрать максимум): "
-        MSG_ASK_CLEANUP="Зачистить из панели сертификаты, которых нет в папке? [Y/n]: "
+        MSG_ASK_CLEANUP="В панели есть сертификаты, которых нет в папке (%s). Удалить их? [y/N]: "
+        MSG_CLEANUP_KEPT="Сертификаты в панели сохранены: %s"
+        MSG_CLEANUP_AUTO="Сертификаты сохранены (нет терминала для вопроса): %s"
+        MSG_CLEANUP_NOTHING="В панели нет сертификатов, отсутствующих в папке"
+        MSG_CLEANUP_ENABLED="Зачистка панели включена флагом --cleanup: %s"
         MSG_ASK_GENERATE="Сгенерировать сертификат? [Y/n] (exit/close/clear = отмена): "
         MSG_GEN_CANCEL="Отменено, ничего не изменено"
         MSG_GEN_INVALID="Некорректный ответ (допустимо: y/n/exit/close/clear)"
@@ -496,7 +553,7 @@ init_lang() {
         MSG_EXPORT_HTTP_STOPPED="HTTP-сервер остановлен"
     else
         HELP_USAGE="incus-cert -n <name> [-d <days>] [-o <dir>] [-s|--serve]"
-        HELP_FLAGS=" -n <name>  certificate filename prefix (required)\n -d <days>  validity in days (default: auto-max)\n -o <dir>   directory for certificates (default: ~/.ssh/incus-certs)\n -s|--serve serve whole folder over HTTP only"
+        HELP_FLAGS=" -n <name>  certificate filename prefix (required)\n -d <days>  validity in days (default: auto-max)\n -o <dir>   directory for certificates (default: ~/.ssh/incus-certs)\n -s|--serve serve whole folder over HTTP only\n --cleanup  remove panel certificates with no matching file (no question)\n --keep     keep them (by default asks, answer \u00abNo\u00bb)"
         MSG_UNKNOWN_FLAG="Unknown flag: %s"
         MSG_ASK_NAME="Certificate filename (Enter = %s): "
         MSG_ASK_DESC="Description/CN (Enter = %s): "
@@ -504,7 +561,11 @@ init_lang() {
         MSG_ASK_PASS_CONFIRM="Confirm password (Enter = skip): "
         MSG_PASS_MISMATCH="Passwords do not match — try again"
         MSG_ASK_DAYS="Validity in days (Enter = auto-pick max): "
-        MSG_ASK_CLEANUP="Clean from panel certs not present in folder? [Y/n]: "
+        MSG_ASK_CLEANUP="Panel has certificates with no matching file (%s). Delete them? [y/N]: "
+        MSG_CLEANUP_KEPT="Panel certificates kept: %s"
+        MSG_CLEANUP_AUTO="Panel certificates kept (no terminal to ask): %s"
+        MSG_CLEANUP_NOTHING="No panel certificates missing from folder"
+        MSG_CLEANUP_ENABLED="Panel cleanup enabled by --cleanup: %s"
         MSG_ASK_GENERATE="Generate certificate? [Y/n] (exit/close/clear = cancel): "
         MSG_GEN_CANCEL="Cancelled, nothing changed"
         MSG_GEN_INVALID="Invalid answer (y/n/exit/close/clear)"
